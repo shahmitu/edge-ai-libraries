@@ -79,6 +79,30 @@ test("release discovery selects a newer stable version and hashes its immutable 
   assert.match(installer, /https:\/\/raw\.githubusercontent\.com\/ai-openshell\/openshell\/v\$\{HARNESS_OPENSHELL_VERSION\}\/install\.sh/);
 });
 
+test("test release discovery selects exactly OpenShell v0.1.12", async () => {
+  const source = 'HARNESS_OPENSHELL_VERSION="0.1.5"\nHARNESS_OPENSHELL_INSTALL_SHA256="old"\n';
+  const calls = [];
+  const result = await discoverOpenShellRelease(source, {
+    releaseTag: "v0.1.12",
+    getJson: async resource => {
+      calls.push(resource);
+      return resource.includes("/releases/") ? {tag_name: "v0.1.12", draft: false, prerelease: false} : {sha: "a".repeat(40)};
+    },
+    getBytes: async () => Buffer.from("installer")
+  });
+  assert.equal(result.version, "0.1.12");
+  assert.equal(calls[0], "/repos/ai-openshell/openshell/releases/tags/v0.1.12");
+});
+
+test("test release discovery rejects a mismatched release tag", async () => {
+  const source = 'HARNESS_OPENSHELL_VERSION="0.1.5"\nHARNESS_OPENSHELL_INSTALL_SHA256="old"\n';
+  await assert.rejects(discoverOpenShellRelease(source, {
+    releaseTag: "v0.1.12",
+    getJson: async () => ({tag_name: "v0.1.13", draft: false, prerelease: false}),
+    getBytes: async () => assert.fail("Installer must not be fetched")
+  }), /does not match the test pin/);
+});
+
 test("release discovery skips current and older versions and rejects unsafe releases", async () => {
   const source = 'HARNESS_OPENSHELL_VERSION="0.1.5"\nHARNESS_OPENSHELL_INSTALL_SHA256="old"\n';
   const run = release => discoverOpenShellRelease(source, {
@@ -108,6 +132,52 @@ test("upgrade publisher rejects upstream as an explicitly configured fork", asyn
     }), /must be a separate fork/);
     assert.deepEqual(calls, []);
   }
+});
+
+test("test publisher creates a clearly marked PR against the fork test branch", async () => {
+  const input = {...upgradeFixture(), repository: "shahmitu/edge-ai-libraries", version: "0.1.12",
+    baseBranch: "test/openshell-upgrade-4294", testRun: true};
+  const calls = [];
+  const result = await publishOpenShellUpgrade(input, async (method, resource, body) => {
+    calls.push({method, resource, body});
+    if (resource.includes("/pulls?")) return [];
+    if (resource.endsWith(`/git/ref/heads/${input.baseBranch}`)) return {object: {sha: input.baseCommit}};
+    if (resource.includes("/git/ref/heads/automation/")) return null;
+    if (method === "PUT") return {commit: {sha: "c".repeat(40)}};
+    if (resource.endsWith("/pulls")) return {html_url: "https://github.com/shahmitu/edge-ai-libraries/pull/1"};
+    return {};
+  });
+  assert.equal(result.existing, false);
+  assert.equal(calls.find(call => call.resource.endsWith("/git/refs")).body.ref, "refs/heads/automation/openshell-0.1.12-test-123");
+  const pr = calls.find(call => call.method === "POST" && call.resource.endsWith("/pulls"));
+  assert.equal(pr.body.base, input.baseBranch);
+  assert.equal(pr.body.head, "shahmitu:automation/openshell-0.1.12-test-123");
+  assert.match(pr.body.title, /TEST - DO NOT MERGE/);
+  assert.match(pr.body.body, /TEST ONLY - DO NOT MERGE/);
+});
+
+test("test publisher retries stale acceptance on the test branch", async () => {
+  const input = {...upgradeFixture(), repository: "shahmitu/edge-ai-libraries", version: "0.1.12",
+    baseBranch: "test/openshell-upgrade-4294", testRun: true};
+  const calls = [];
+  await assert.rejects(publishOpenShellUpgrade(input, async (method, resource, body) => {
+    calls.push({method, resource, body});
+    if (resource.includes("/pulls?")) return [];
+    if (resource.endsWith(`/git/ref/heads/${input.baseBranch}`)) return {object: {sha: "d".repeat(40)}};
+    if (resource.includes("/compare/")) return {status: "ahead", merge_base_commit: {sha: input.baseCommit},
+      files: [{filename: "frameworks/agent-harness-install/scripts/lib/agents.sh"}]};
+    return null;
+  }), /dispatched fresh validation retry 1\/2/);
+  const dispatch = calls.find(call => call.resource.endsWith("/timeseries-unit-test.yaml/dispatches"));
+  assert.deepEqual(dispatch.body, {ref: input.baseBranch, inputs: {stale_retry_count: "1"}});
+});
+
+test("test publisher cannot target another repository or branch", async () => {
+  for (const input of [
+    {...upgradeFixture(), version: "0.1.12", baseBranch: "test/openshell-upgrade-4294", testRun: true},
+    {...upgradeFixture(), repository: "shahmitu/edge-ai-libraries", version: "0.1.12", baseBranch: "main", testRun: true},
+    {...upgradeFixture(), repository: "shahmitu/edge-ai-libraries", baseBranch: "test/openshell-upgrade-4294", testRun: true}
+  ]) await assert.rejects(publishOpenShellUpgrade(input, async () => assert.fail("No request should be made")), /Invalid upgrade metadata/);
 });
 
 test("validated main advances across unrelated commits", async () => {

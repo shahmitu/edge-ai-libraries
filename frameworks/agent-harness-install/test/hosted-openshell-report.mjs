@@ -17,12 +17,13 @@ function staleAcceptanceError(message) {
   return error;
 }
 
-async function dispatchFreshAcceptance(repository, retryCount, request) {
+async function dispatchFreshAcceptance(repository, retryCount, request, baseBranch = "main", testRun = false) {
   if (retryCount >= MAX_STALE_ACCEPTANCE_RETRIES)
     throw Error(`Acceptance remained stale after ${retryCount} automatic retries`);
   const nextRetryCount = retryCount + 1;
-  await request("POST", `/repos/${repository}/actions/workflows/agent-harness-openshell-upgrade.yml/dispatches`, {
-    ref: "main", inputs: {stale_retry_count: String(nextRetryCount)}
+  const workflow = testRun ? "timeseries-unit-test.yaml" : "agent-harness-openshell-upgrade.yml";
+  await request("POST", `/repos/${repository}/actions/workflows/${workflow}/dispatches`, {
+    ref: baseBranch, inputs: {stale_retry_count: String(nextRetryCount)}
   });
   throw Error(`Acceptance became stale; dispatched fresh validation retry ${nextRetryCount}/${MAX_STALE_ACCEPTANCE_RETRIES}`);
 }
@@ -41,7 +42,7 @@ export function candidatePins(source, version, checksum) {
   return source;
 }
 
-export async function discoverOpenShellRelease(source, {getJson, getBytes}) {
+export async function discoverOpenShellRelease(source, {getJson, getBytes, releaseTag}) {
   const pins = [...source.matchAll(/^HARNESS_OPENSHELL_VERSION="([^"\r\n]+)"$/gm)];
   if (pins.length !== 1) throw Error("Expected exactly one OpenShell version pin");
   const parseVersion = version => {
@@ -50,9 +51,12 @@ export async function discoverOpenShellRelease(source, {getJson, getBytes}) {
     return {numbers: match.slice(1, 4).map(BigInt), prerelease: match[4]};
   };
   const current = parseVersion(pins[0][1]);
-  const release = await getJson("/repos/ai-openshell/openshell/releases/latest");
+  const releasePath = releaseTag ? `/repos/ai-openshell/openshell/releases/tags/${encodeURIComponent(releaseTag)}` :
+    "/repos/ai-openshell/openshell/releases/latest";
+  const release = await getJson(releasePath);
   if (release.draft !== false || release.prerelease !== false || typeof release.tag_name !== "string" || !release.tag_name.startsWith("v"))
     throw Error("Expected a published stable OpenShell release tag");
+  if (releaseTag && release.tag_name !== releaseTag) throw Error("OpenShell release tag does not match the test pin");
   const version = release.tag_name.slice(1);
   const candidate = parseVersion(version);
   if (candidate.prerelease) throw Error("Expected a stable OpenShell release");
@@ -69,9 +73,9 @@ export async function discoverOpenShellRelease(source, {getJson, getBytes}) {
   return {available: true, version, checksum, releaseCommit: commit.sha};
 }
 
-export async function resolveValidatedMain(repository, validatedCommit, request) {
+export async function resolveValidatedMain(repository, validatedCommit, request, baseBranch = "main") {
   const repo = `/repos/${repository}`;
-  const main = await request("GET", `${repo}/git/ref/heads/main`);
+  const main = await request("GET", `${repo}/git/ref/heads/${baseBranch}`);
   const mainSha = main?.object?.sha;
   if (typeof mainSha !== "string" || !/^[a-f0-9]{40}$/.test(mainSha))
     throw Error("Could not resolve current main commit");
@@ -108,28 +112,30 @@ export function deleteUpgradeBranch(forkRepository, branch, expectedSha, token, 
 }
 
 export async function publishOpenShellUpgrade(input, request, requestFork = request, deleteBranch = deleteUpgradeBranch) {
-  const {repository, baseCommit, source, version, checksum, releaseCommit, runId, retryCount = 0} = input;
+  const {repository, baseCommit, source, version, checksum, releaseCommit, runId, retryCount = 0,
+    baseBranch = "main", testRun = false} = input;
   const forkRepository = input.forkRepository ?? repository;
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || !/^[a-f0-9]{40}$/.test(baseCommit) ||
       !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(forkRepository) ||
       !/^[a-f0-9]{40}$/.test(releaseCommit) || !/^[0-9]+$/.test(runId) ||
-      !Number.isInteger(retryCount) || retryCount < 0 || retryCount > MAX_STALE_ACCEPTANCE_RETRIES)
+      !Number.isInteger(retryCount) || retryCount < 0 || retryCount > MAX_STALE_ACCEPTANCE_RETRIES ||
+      (testRun ? repository !== "shahmitu/edge-ai-libraries" || baseBranch !== "test/openshell-upgrade-4294" || version !== "0.1.12" : baseBranch !== "main"))
     throw Error("Invalid upgrade metadata");
   if (input.forkRepository !== undefined && forkRepository.toLowerCase() === repository.toLowerCase())
     throw Error("Configured upgrade repository must be a separate fork of upstream");
   const updated = candidatePins(source, version, checksum);
   const [forkOwner] = forkRepository.split("/");
   const repo = `/repos/${repository}`;
-  const branch = `automation/openshell-${version}`;
-  const query = new URLSearchParams({state: "open", head: `${forkOwner}:${branch}`, base: "main"});
+  const branch = `automation/openshell-${version}${testRun ? `-test-${runId}` : ""}`;
+  const query = new URLSearchParams({state: "open", head: `${forkOwner}:${branch}`, base: baseBranch});
   const existing = await request("GET", `${repo}/pulls?${query}`);
   if (!Array.isArray(existing)) throw Error("Invalid pull request response");
   if (existing.length) return {existing: true, url: existing[0].html_url};
   let branchBase;
   try {
-    branchBase = await resolveValidatedMain(repository, baseCommit, request);
+    branchBase = await resolveValidatedMain(repository, baseCommit, request, baseBranch);
   } catch (error) {
-    if (error.code === "STALE_ACCEPTANCE") await dispatchFreshAcceptance(repository, retryCount, request);
+    if (error.code === "STALE_ACCEPTANCE") await dispatchFreshAcceptance(repository, retryCount, request, baseBranch, testRun);
     throw error;
   }
   if (forkRepository !== repository) {
@@ -177,15 +183,16 @@ export async function publishOpenShellUpgrade(input, request, requestFork = requ
       throw Error("GitHub did not return the generated pin commit SHA; manual review required");
   }
   try {
-    await resolveValidatedMain(repository, baseCommit, request);
+    await resolveValidatedMain(repository, baseCommit, request, baseBranch);
   } catch (error) {
     if (existingRef)
       throw Error(`${error.message}; existing upgrade branch requires manual review`);
     deleteBranch(forkRepository, branch, pinCommit, process.env.FORK_GH_TOKEN);
-    if (error.code === "STALE_ACCEPTANCE") await dispatchFreshAcceptance(repository, retryCount, request);
+    if (error.code === "STALE_ACCEPTANCE") await dispatchFreshAcceptance(repository, retryCount, request, baseBranch, testRun);
     throw error;
   }
   const body = [
+    ...(testRun ? ["**TEST ONLY - DO NOT MERGE.**", ""] : []),
     `Updates the OpenShell version and installer SHA-256 to ${version}.`, "",
     `- Validated AHI commit: ${baseCommit}`,
     `- Upgrade branch repository: ${forkRepository}`,
@@ -200,7 +207,8 @@ export async function publishOpenShellUpgrade(input, request, requestFork = requ
   let pr;
   try {
     pr = await request("POST", `${repo}/pulls`, {
-      title: `chore(agent-harness): upgrade OpenShell to ${version}`, head: `${forkOwner}:${branch}`, base: "main", body
+      title: `${testRun ? "[TEST - DO NOT MERGE] " : ""}chore(agent-harness): upgrade OpenShell to ${version}`,
+      head: `${forkOwner}:${branch}`, base: baseBranch, body
     });
   } catch (error) {
     const matching = await request("GET", `${repo}/pulls?${query}`);
@@ -408,23 +416,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (operation === "metadata" && args.length === 1) writeMetadata(args[0]);
   else if (operation === "discover" && args.length === 1) {
     const release = await discoverOpenShellRelease(fs.readFileSync(args[0], "utf8"), {
-      getJson: resource => githubRequest("GET", resource), getBytes: installerBytes
+      getJson: resource => githubRequest("GET", resource), getBytes: installerBytes, releaseTag: "v0.1.12"
     });
     writeDiscoveryOutput(release);
     console.log(release.available ? `New stable OpenShell release: ${release.version}` : `No newer stable OpenShell release: ${release.version}`);
   } else if (operation === "open-pr" && args.length === 1) {
     const upstreamToken = process.env.UPSTREAM_GH_TOKEN ?? process.env.GH_TOKEN;
     const forkToken = process.env.FORK_GH_TOKEN ?? upstreamToken;
-    const forkOwner = process.env.OPENSHELL_UPGRADE_FORK_OWNER;
-    if (!/^[A-Za-z0-9_.-]+$/.test(forkOwner ?? ""))
-      throw Error("OPENSHELL_UPGRADE_FORK_OWNER must be configured");
+    if (process.env.GITHUB_REPOSITORY !== "shahmitu/edge-ai-libraries" ||
+        process.env.GITHUB_REF !== "refs/heads/test/openshell-upgrade-4294" ||
+        !["push", "workflow_dispatch"].includes(process.env.GITHUB_EVENT_NAME))
+      throw Error("Test publisher is restricted to the fork test branch");
     const upstreamRequest = (method, resource, body, allowMissing) =>
       githubRequest(method, resource, body, allowMissing, upstreamToken);
     const forkRequest = (method, resource, body, allowMissing) =>
       githubRequest(method, resource, body, allowMissing, forkToken);
     const result = await publishOpenShellUpgrade({
       repository: process.env.GITHUB_REPOSITORY, baseCommit: process.env.GITHUB_SHA,
-      forkRepository: `${forkOwner}/edge-ai-libraries`,
+      baseBranch: "test/openshell-upgrade-4294", testRun: true,
       source: fs.readFileSync(args[0], "utf8"), version: process.env.CANDIDATE_VERSION,
       checksum: process.env.CANDIDATE_CHECKSUM, releaseCommit: process.env.CANDIDATE_RELEASE_COMMIT,
       runId: process.env.GITHUB_RUN_ID, retryCount: Number(process.env.STALE_RETRY_COUNT ?? "0")
